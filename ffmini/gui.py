@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -11,7 +12,7 @@ from tkinter import filedialog, messagebox, ttk
 import tkinter.font as tkfont
 
 from . import command as C
-from . import encoders
+from . import dnd, encoders
 from .runner import Job, probe
 
 BG, FG, MUTED, LINE, FIELD = "#f2f2f2", "#333333", "#888888", "#bbbbbb", "#ffffff"
@@ -33,6 +34,7 @@ class App:
         self.job_started = 0.0
         self.output_auto = True
         self.generated = ""
+        self.done_output = ""
         self.encoders = [encoders.CPU_ENCODER]
 
         root.title("ffmini")
@@ -50,7 +52,7 @@ class App:
         self.v_fix_pts = tk.BooleanVar(value=True)
         self.v_fix_genpts = tk.BooleanVar(value=False)
         self.v_fix_err = tk.BooleanVar(value=False)
-        self.v_info = tk.StringVar(value="尚未選擇檔案")
+        self.v_info = tk.StringVar(value="選擇或拖曳檔案到視窗")
         self.v_status = tk.StringVar(value="")
         self.v_edited = tk.StringVar(value="")
 
@@ -63,6 +65,8 @@ class App:
         self.refresh()
 
         threading.Thread(target=self._detect_encoders, daemon=True).start()
+        root.update_idletasks()
+        dnd.enable(root, self._on_drop)
 
     # ---------- look ----------
     def _style(self):
@@ -88,9 +92,17 @@ class App:
         s.configure("TNotebook.Tab", padding=(14, 4), background="#e2e2e2")
         s.map("TNotebook.Tab", background=[("selected", BG)])
         s.configure("Muted.TLabel", foreground=MUTED)
+        s.configure("Error.TLabel", foreground="#111111",
+                    font=(tkfont.nametofont("TkDefaultFont").actual("family"), 10, "bold"))
         s.configure("TCombobox", arrowcolor=FG)
-        s.map("TCombobox", fieldbackground=[("readonly", FIELD)],
-              selectbackground=[("readonly", FIELD)],
+        # clam paints readonly+focus as white text on blue; keep it grayscale
+        # (overriding only the background would leave white-on-white text).
+        s.map("TCombobox",
+              foreground=[("readonly", "focus", FG)],
+              fieldbackground=[("readonly", "focus", "#e6e6e6"),
+                               ("readonly", FIELD)],
+              selectbackground=[("readonly", "focus", "#e6e6e6"),
+                                ("readonly", FIELD)],
               selectforeground=[("readonly", FG)])
         s.configure("Horizontal.TProgressbar", background="#666666",
                     bordercolor=LINE, lightcolor="#666666", darkcolor="#666666")
@@ -113,6 +125,11 @@ class App:
         out.grid(row=2, column=1, sticky="ew", padx=6)
         out.bind("<Key>", lambda e: self._manual_output())
         ttk.Button(top, text="另存…", command=self.pick_output).grid(row=2, column=2)
+        self.v_out_err = tk.StringVar()
+        self.lbl_out_err = ttk.Label(top, textvariable=self.v_out_err,
+                                     style="Error.TLabel")
+        self.lbl_out_err.grid(row=3, column=1, sticky="w", padx=6, pady=(2, 0))
+        self.lbl_out_err.grid_remove()
 
         self.nb = ttk.Notebook(self.root)
         self.nb.pack(fill="x", pady=12, **pad)
@@ -170,6 +187,9 @@ class App:
         bar = ttk.Frame(self.root)
         bar.pack(fill="x", **pad)
         ttk.Button(bar, text="複製指令", command=self.copy).pack(side="left")
+        self.btn_open = ttk.Button(bar, text="開啟位置", command=self.open_location,
+                                   state="disabled")
+        self.btn_open.pack(side="left", padx=6)
         self.btn_run = ttk.Button(bar, text="執行", style="Primary.TButton",
                                   command=self.run_or_cancel)
         self.btn_run.pack(side="right")
@@ -208,6 +228,29 @@ class App:
         self.txt.delete("1.0", "end")
         self.txt.insert("1.0", self.generated)
         self._check_edited()
+        self._validate()
+
+    def validation_error(self) -> str | None:
+        """None if runnable; "" if not runnable but nothing to complain about."""
+        src, out = self.v_input.get().strip(), self.v_output.get().strip()
+        if not src:
+            return ""
+        if not out:
+            return "請指定輸出檔案"
+        if os.path.normcase(os.path.abspath(out)) == os.path.normcase(
+                os.path.abspath(src)):
+            return "輸出不能和輸入相同"
+        return None
+
+    def _validate(self):
+        err = self.validation_error()
+        self.v_out_err.set(err or "")
+        if err:
+            self.lbl_out_err.grid()
+        else:
+            self.lbl_out_err.grid_remove()
+        if not self.job:  # while running, the button is "取消" and stays enabled
+            self.btn_run.configure(state="disabled" if err is not None else "normal")
 
     def current_text(self) -> str:
         return self.txt.get("1.0", "end").strip()
@@ -240,8 +283,19 @@ class App:
             title="選擇影片",
             filetypes=[("影片", "*.mp4 *.mkv *.mov *.avi *.flv *.ts *.webm *.m4v *.wmv"),
                        ("所有檔案", "*.*")])
-        if not path:
+        if path:
+            self.set_input(path)
+
+    def _on_drop(self, paths: list[str]):
+        files = [p for p in paths if os.path.isfile(p)]
+        if not files:
             return
+        if self.job:
+            self.v_status.set("執行中，無法更換輸入檔")
+            return
+        self.set_input(files[0])
+
+    def set_input(self, path: str):
         path = os.path.normpath(path)
         self.output_auto = True
         self.v_input.set(path)
@@ -274,6 +328,13 @@ class App:
             self.output_auto = False
             self.v_output.set(os.path.normpath(path))
 
+    def open_location(self):
+        path = self.done_output
+        if path and os.path.exists(path):
+            subprocess.Popen(["explorer", "/select,", path])
+        elif path and os.path.isdir(os.path.dirname(path)):
+            os.startfile(os.path.dirname(path))
+
     def copy(self):
         self.root.clipboard_clear()
         self.root.clipboard_append(self.current_text())
@@ -287,17 +348,10 @@ class App:
         self.start()
 
     def start(self):
-        if not self.v_input.get():
-            messagebox.showinfo("ffmini", "請先選擇輸入檔案")
+        if self.validation_error() is not None:
+            self._validate()
             return
         out = self.v_output.get()
-        if not out:
-            messagebox.showinfo("ffmini", "請指定輸出檔案")
-            return
-        if os.path.normcase(os.path.abspath(out)) == os.path.normcase(
-                os.path.abspath(self.v_input.get())):
-            messagebox.showwarning("ffmini", "輸出不能和輸入是同一個檔案")
-            return
         if os.path.exists(out) and not messagebox.askyesno(
                 "ffmini", f"{os.path.basename(out)} 已存在，要覆蓋嗎？"):
             return
@@ -312,6 +366,7 @@ class App:
             messagebox.showerror("ffmini", f"無法執行 ffmpeg：{e}")
             return
         self.job_started = time.monotonic()
+        self.btn_open.configure(state="disabled")
         self.pb["value"] = 0
         self.btn_run.configure(text="取消", style="TButton")
         self.v_status.set("執行中…")
@@ -350,10 +405,13 @@ class App:
     def _finished(self, code: int, tail: str, cancelled: bool):
         self.job = None
         self.btn_run.configure(text="執行", style="Primary.TButton")
+        self._validate()
         out = self.run_opts.output
         if code == 0 and not cancelled:
             self.pb["value"] = 100
             self.v_status.set(f"完成 · {_fmt_time(time.monotonic() - self.job_started)} · {out}")
+            self.done_output = out
+            self.btn_open.configure(state="normal")
             return
         # cancelled or failed: drop the incomplete output
         self.pb["value"] = 0
